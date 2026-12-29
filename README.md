@@ -15,7 +15,9 @@ npm run dev
 
 `npm run dev`로 켜면 `app.js`를 저장할 때마다 서버가 다시 시작됩니다. 화면 파일(`views`, `public`)은 브라우저를 새로고침하면 바뀝니다.
 
-글은 DB가 아니라 서버 메모리에 저장됩니다. **서버가 다시 시작되면 작성한 글은 사라지고 예시 글만 남습니다.**
+글은 DB가 아니라 서버 메모리에 저장됩니다. **서버가 다시 시작되면 작성한 글은 사라지고 예시 글만 남습니다.** 좋아요도 함께 초기화됩니다.
+
+로그인이 없어서 좋아요는 브라우저 쿠키로 사람을 구분합니다. 한 브라우저에서 글마다 한 번만 누를 수 있고, 다시 누르면 취소됩니다.
 
 ## 들어 있는 기능
 
@@ -26,6 +28,7 @@ npm run dev
 | 글쓰기 | `GET /posts/new`, `POST /posts` | `views/form.ejs` |
 | 글 수정 | `GET /posts/:id/edit`, `POST /posts/:id/edit` | `views/form.ejs` |
 | 글 삭제 | `POST /posts/:id/delete` | 없음 |
+| 좋아요, 좋아요 취소 | `POST /posts/:id/like` | `views/detail.ejs` |
 
 ## 폴더 구조
 
