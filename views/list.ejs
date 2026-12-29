@@ -9,6 +9,7 @@
       <th>제목</th>
       <th>작성자</th>
       <th>작성일</th>
+      <th>좋아요</th>
     </tr>
   </thead>
   <tbody>
@@ -18,6 +19,7 @@
         <td class="title"><a href="/posts/<%= post.id %>"><%= post.title %></a></td>
         <td><%= post.author %></td>
         <td><%= post.createdAt %></td>
+        <td><%= post.likedBy.size %></td>
       </tr>
     <% }) %>
   </tbody>
