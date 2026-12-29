@@ -6,6 +6,12 @@
   <div class="content"><%= post.content %></div>
 </article>
 
+<form class="like-form" method="post" action="/posts/<%= post.id %>/like">
+  <button class="button like <%= liked ? 'liked' : '' %>" aria-pressed="<%= liked %>">
+    <span aria-hidden="true"><%= liked ? '♥' : '♡' %></span> 좋아요 <%= post.likedBy.size %>
+  </button>
+</form>
+
 <div class="actions">
   <a class="button secondary" href="/">목록</a>
   <a class="button secondary" href="/posts/<%= post.id %>/edit">수정</a>

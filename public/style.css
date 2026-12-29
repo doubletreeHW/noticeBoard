@@ -90,6 +90,23 @@ h1 {
   overflow-wrap: anywhere;
 }
 
+/* 좋아요 */
+.like-form {
+  margin-top: 24px;
+  text-align: center;
+}
+
+.button.like {
+  border-color: #c62828;
+  color: #c62828;
+  background: #fff;
+}
+
+.button.like.liked {
+  color: #fff;
+  background: #c62828;
+}
+
 /* 글쓰기, 수정 */
 .post-form label {
   display: block;
