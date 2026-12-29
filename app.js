@@ -17,6 +17,7 @@ const posts = [
     author: '튜터',
     content: '글쓰기 버튼을 눌러 새 글을 남겨 보세요.',
     createdAt: '2026. 1. 2. 10:00',
+    hates: 0,
   },
   {
     id: 1,
@@ -24,6 +25,7 @@ const posts = [
     author: '튜터',
     content: '이 게시판에 팀원들과 함께 기능을 추가해 보세요.',
     createdAt: '2026. 1. 1. 10:00',
+    hates: 0,
   },
 ];
 let nextId = 3;
@@ -72,6 +74,7 @@ app.post('/posts', (req, res) => {
     author: form.author,
     content: form.content,
     createdAt: new Date().toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short', hourCycle: 'h23' }),
+    hates: 0,
   };
   posts.unshift(post);
   res.redirect(`/posts/${post.id}`);
