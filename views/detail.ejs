@@ -1,0 +1,17 @@
+<%- include('partials/header') %>
+
+<article>
+  <h1><%= post.title %></h1>
+  <p class="meta"><%= post.author %> · <%= post.createdAt %></p>
+  <div class="content"><%= post.content %></div>
+</article>
+
+<div class="actions">
+  <a class="button secondary" href="/">목록</a>
+  <a class="button secondary" href="/posts/<%= post.id %>/edit">수정</a>
+  <form method="post" action="/posts/<%= post.id %>/delete" onsubmit="return confirm('이 글을 삭제할까요?')">
+    <button class="button danger">삭제</button>
+  </form>
+</div>
+
+<%- include('partials/footer') %>

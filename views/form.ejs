@@ -1,0 +1,25 @@
+<%- include('partials/header') %>
+
+<h1><%= heading %></h1>
+
+<% if (error) { %>
+  <p class="error"><%= error %></p>
+<% } %>
+
+<form class="post-form" method="post" action="<%= action %>">
+  <label for="title">제목</label>
+  <input id="title" name="title" value="<%= post.title %>" required>
+
+  <label for="author">작성자</label>
+  <input id="author" name="author" value="<%= post.author %>" required>
+
+  <label for="content">내용</label>
+  <textarea id="content" name="content" rows="10" required><%= post.content %></textarea>
+
+  <div class="actions">
+    <a class="button secondary" href="/">취소</a>
+    <button class="button">저장</button>
+  </div>
+</form>
+
+<%- include('partials/footer') %>
