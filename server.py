@@ -13,6 +13,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import common
+import coverage
 import db
 import members
 from common import ApiError, coord, need_user, number, text
@@ -57,7 +58,20 @@ def areas(con, user, query, data):
         "SELECT area_latitude, area_longitude, area_score FROM AREA_SCORE_VW"
         " WHERE area_latitude BETWEEN ? AND ? AND area_longitude BETWEEN ? AND ? LIMIT 3000",
         (s - .01, n, w - .01, e)).fetchall()
-    return {"items": [[r[0], r[1], shown_score(r[2])] for r in rows]}
+    scored = scored_regions(con)
+    return {"items": [[r[0], r[1], shown_score(r[2]) if in_regions(scored, r[0], r[1]) else None] for r in rows]}
+
+
+def scored_regions(con):
+    """CCTV가 충분히 공개되어 점수를 보여줄 지역 이름들. 가상 데이터일 때는 가리지 않는다(None)."""
+    if db.is_sample(con):
+        return None
+    return {name for name, rate in coverage.rates(con).items() if coverage.enough(rate)}
+
+
+def in_regions(scored, lat, lng):
+    """1km 칸이 점수를 보여줄 지역인지 칸의 가운데를 기준으로 판단한다."""
+    return scored is None or coverage.region_at(lat + .005, lng + .005) in scored
 
 
 def shown_score(value):
@@ -68,23 +82,34 @@ def area_detail(con, user, query, data):
     """누른 지점의 반경 안 시설로 점수를 낸다. (칸으로 세면 경계 양쪽의 점수가 크게 달라진다)"""
     lat, lng = coord(query)
     counts = infra_around(con, lat, lng, db.SCORE_RADIUS_M)
+    scored, region = scored_regions(con), None
+    if scored is not None:
+        name = coverage.region_at(lat, lng)
+        region = {"name": name, "rate": coverage.rates(con).get(name)}
+    enough = scored is None or region["name"] in scored
     types, nearest = [], []
     for t in con.execute("SELECT * FROM INFRA_TYPE_TB ORDER BY type_id").fetchall():
         count = counts[t["type_id"]]
         types.append({"type": t["type_id"], "name": t["type_name"], "count": count,
-                      "score": round(t["type_point"] * math.log1p(count), 1)})
+                      "score": round(t["type_point"] * math.log1p(count), 1) if enough else None})
         found = nearest_infra(con, t["type_id"], lat, lng)
         if found:
             nearest.append({"type": t["type_id"], "name": t["type_name"], **found})
-    # 순위는 누른 지점이 속한 1km 칸끼리 비교한다. 칸에 시설이 없으면 순위도 없다.
-    total, higher = con.execute(
-        "WITH s AS MATERIALIZED (SELECT * FROM AREA_SCORE_VW),"
-        " here AS (SELECT area_score FROM s WHERE area_latitude=? AND area_longitude=?)"
-        " SELECT COUNT(*), SUM(s.area_score > here.area_score) FROM s, here",
-        (db.cell(lat), db.cell(lng))).fetchone()
-    return {"score": shown_score(db.score(db.type_points(con), counts)), "maxScore": MAX_SCORE,
-            "radius": db.SCORE_RADIUS_M, "types": types, "nearest": nearest,
-            "rank": higher + 1 if total else None, "totalAreas": total}
+    rank, total = area_rank(con, scored, lat, lng) if enough else (None, 0)
+    return {"score": shown_score(db.score(db.type_points(con), counts)) if enough else None,
+            "maxScore": MAX_SCORE, "radius": db.SCORE_RADIUS_M, "types": types, "nearest": nearest,
+            "rank": rank, "totalAreas": total, "region": region, "minRate": coverage.MIN_RATE}
+
+
+def area_rank(con, scored, lat, lng):
+    """누른 지점이 속한 1km 칸의 (순위, 전체 칸 수). 점수를 보여주는 지역의 칸끼리만 비교한다."""
+    cells = {(r[0], r[1]): r[2] for r in con.execute(
+        "SELECT area_latitude, area_longitude, area_score FROM AREA_SCORE_VW")
+        if in_regions(scored, r[0], r[1])}
+    here = cells.get((db.cell(lat), db.cell(lng)))
+    if here is None:  # 칸에 시설이 없으면 순위도 없다
+        return None, 0
+    return 1 + sum(s > here for s in cells.values()), len(cells)
 
 
 def infra_around(con, lat, lng, radius):
@@ -141,8 +166,8 @@ def route_score(con, user, query, data):
     routes = data.get("routes")
     if not isinstance(routes, list) or not 1 <= len(routes) <= 8:
         raise ApiError(400, "경로 후보가 올바르지 않습니다.")
-    points = db.type_points(con)
-    results = []
+    points, scored = db.type_points(con), scored_regions(con)
+    results, low_data = [], set()  # low_data: 경로가 지나는 데이터 부족 지역
     for route in routes:
         if not isinstance(route, list) or not 2 <= len(route) <= 5000:
             raise ApiError(400, "경로 후보가 올바르지 않습니다.")
@@ -153,6 +178,8 @@ def route_score(con, user, query, data):
         length = sum(db.distance_m(*p, *q) for p, q in zip(path, path[1:]))
         if length > 30_000:
             raise ApiError(400, "경로가 너무 깁니다.")
+        if scored is not None:
+            low_data |= {coverage.region_at(*p) or "확인할 수 없는 지역" for p in path} - scored
         counts = infra_along(con, path)
         # 1km당 개수로 바꿔야 단순히 길게 돌아가는 경로가 유리해지지 않는다
         per_km = {t: n / max(length / 1000, .1) for t, n in counts.items()}
@@ -162,7 +189,7 @@ def route_score(con, user, query, data):
     limit = results[shortest]["length"] * MAX_DETOUR
     safest = max((i for i, r in enumerate(results) if r["length"] <= limit),
                  key=lambda i: (results[i]["score"], -results[i]["length"]))
-    return {"results": results, "shortest": shortest, "safest": safest}
+    return {"results": results, "shortest": shortest, "safest": safest, "lowData": sorted(low_data)}
 
 
 def infra_along(con, path):

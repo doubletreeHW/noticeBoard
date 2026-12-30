@@ -6,6 +6,7 @@
   python import_data.py all    fetch_data.py로 받은 data/ 폴더 전체
 """
 import argparse
+import collections
 import csv
 import io
 import json
@@ -14,6 +15,7 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import coverage
 import db
 
 TYPES = {"cctv": db.CCTV, "bell": db.BELL, "police": db.POLICE}
@@ -54,7 +56,7 @@ def load_all(folder, db_path=None):
     def official(name):
         rows = json.loads((folder / name).read_text(encoding="utf-8"))
         return [(r["refine_wgs84_lat"], r["refine_wgs84_logt"]) for r in rows if r["refine_wgs84_lat"]]
-    cctv = parse("cctv", folder / "cctv.csv")[0]
+    cctv, _, _, cameras = parse("cctv", folder / "cctv.csv")
     bell = parse("bell", folder / "bell.csv")[0] + official("gg_bell.json")
     police = official("gg_police.json")
     near = {(db.cell(a), db.cell(b)) for a, b in police}
@@ -67,7 +69,7 @@ def load_all(folder, db_path=None):
     data = {db.CCTV: cctv, db.BELL: bell, db.POLICE: police}
     data = {t: list({(round(a, 5), round(b, 5)): (round(a, 7), round(b, 7)) for a, b in ps}.values())
             for t, ps in data.items()}
-    store(data, db_path)
+    store(data, db_path, cameras)
     return {t: len(ps) for t, ps in data.items()}
 
 
@@ -81,7 +83,9 @@ def parse(kind, path, all_cctv=False):
         raise ValueError(f"위도/경도 컬럼이 없습니다. 컬럼: {list(rows[0])}")
     purpose_col = find_column(rows, "설치목적") if kind == "cctv" and not all_cctv else None
 
+    count_col = find_column(rows, "카메라대수")
     points, filtered, invalid = [], 0, 0
+    cameras, seen = collections.Counter(), set()  # 지역별 카메라 대수
     for row in rows:
         if purpose_col and not any(p in (row[purpose_col] or "") for p in CCTV_PURPOSES):
             filtered += 1
@@ -93,21 +97,26 @@ def parse(kind, path, all_cctv=False):
             continue
         if 33 <= lat <= 39 and 124 <= lng <= 132:
             points.append((round(lat, 7), round(lng, 7)))
+            line = tuple(map(str, row.values()))
+            if kind == "cctv" and line not in seen:  # 내용이 똑같은 행은 한 번만 센다
+                seen.add(line)
+                count = (row[count_col] or "").strip() if count_col else ""
+                cameras[coverage.region_at(lat, lng)] += int(count) if count.isdecimal() else 1
         else:
             invalid += 1
     if not points:
         raise ValueError("유효한 좌표가 하나도 없어 기존 데이터를 그대로 두었습니다.")
-    return points, filtered, invalid
+    return points, filtered, invalid, cameras
 
 
 def load(kind, path, all_cctv=False, db_path=None):
-    points, filtered, invalid = parse(kind, path, all_cctv)
-    store({TYPES[kind]: points}, db_path)
+    points, filtered, invalid, cameras = parse(kind, path, all_cctv)
+    store({TYPES[kind]: points}, db_path, cameras)
     return len(points), filtered, invalid
 
 
-def store(data, db_path=None):
-    """{유형ID: 좌표 목록}을 한 번에 교체한다. 도중에 실패하면 기존 데이터가 그대로 남는다."""
+def store(data, db_path=None, cameras=None):
+    """{유형ID: 좌표 목록}과 지역별 카메라 대수를 한 번에 교체한다. 도중에 실패하면 기존 데이터가 그대로 남는다."""
     db.init(db_path)
     con = db.connect(db_path)
     try:
@@ -117,6 +126,10 @@ def store(data, db_path=None):
             for type_id, points in data.items():
                 con.execute("DELETE FROM INFRA_TB WHERE type_id=?", (type_id,))
                 db.add_infra(con, type_id, points)
+            if db.CCTV in data:
+                con.execute("UPDATE REGION_TB SET cctv_open=0")
+                con.executemany("UPDATE REGION_TB SET cctv_open=? WHERE region_name=?",
+                                [(n, name) for name, n in (cameras or {}).items()])
             con.execute("DELETE FROM AREA_TB WHERE area_id NOT IN (SELECT area_id FROM INFRA_TB)")
             con.execute("PRAGMA user_version = 0")
     finally:

@@ -120,6 +120,13 @@ CREATE TABLE AREA_TB (
   UNIQUE KEY UQ_AREA (area_latitude, area_longitude)
 );
 
+CREATE TABLE REGION_TB (
+  region_name VARCHAR(30) NOT NULL COMMENT '시군구 이름',
+  cctv_total  INT         NULL COMMENT '통합관제센터 카메라 대수 (모르면 NULL)',
+  cctv_open   INT         NOT NULL DEFAULT 0 COMMENT '공개 파일에 있는 카메라 대수',
+  PRIMARY KEY (region_name)
+);
+
 CREATE TABLE INFRA_TYPE_TB (
   type_id    VARCHAR(5)  NOT NULL COMMENT '유형ID',
   type_name  VARCHAR(20) NOT NULL COMMENT '유형명',

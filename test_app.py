@@ -17,6 +17,7 @@ os.environ["SAFEAPP_DB"] = str(Path(TMP.name) / "test.db")
 os.environ.pop("SMTP_HOST", None)
 
 import common  # noqa: E402
+import coverage  # noqa: E402
 import db  # noqa: E402
 import import_data  # noqa: E402
 import members  # noqa: E402
@@ -70,6 +71,14 @@ class Client:
     def login(self, uid):
         assert self.call("POST", "/api/login", {"id": uid, "password": "safe1234"})[0] == 200
         return self
+
+
+def open_all_cctv():
+    """모든 지역의 CCTV가 다 공개된 것으로 만든다."""
+    con = db.connect()
+    with con:
+        con.execute("UPDATE REGION_TB SET cctv_open=cctv_total")
+    con.close()
 
 
 class AppTest(unittest.TestCase):
@@ -398,6 +407,7 @@ class AppTest(unittest.TestCase):
         import_data.load("bell", folder / "b.csv")
         import_data.load("police", folder / "p.xml")
         import_data.load("police", folder / "p.xml")  # 다시 넣어도 중복되지 않는다
+        open_all_cctv()
         c = self.client()
         self.assertFalse(c.call("GET", "/api/me")[1]["sampleData"])
         cctv, bell, police = (db.MODEL["points"][t] for t in ("T01", "T02", "T03"))
@@ -425,12 +435,67 @@ class AppTest(unittest.TestCase):
         with con:  # 칸 경계(위도 36.01) 바로 아래에 몰려 있는 CCTV 20대
             db.add_infra(con, db.CCTV, [(36.0099, 128.005 + i / 1e5) for i in range(20)])
         con.close()
+        open_all_cctv()
         c = self.client()
         below, above = (c.call("GET", f"/api/area?lat={lat}&lng=128.005")[1] for lat in (36.00995, 36.01005))
         self.assertEqual(below["score"], above["score"])  # 칸이 바뀌어도 점수는 그대로다
         self.assertIsNone(above["rank"])
         points = db.MODEL["points"]
         self.assertLess(db.score(points, {"T01": 20}), 5 * db.score(points, {"T01": 1}))
+
+    def test_region_lookup(self):
+        for lat, lng, name in ((37.4979, 127.0276, "서울 서초구"), (37.4018, 126.9228, "경기 안양시"),
+                               (35.15, 126.85, "광주광역시 전체"), (35.87, 128.6, "대구 도심 6개 구"),
+                               (37.0, 130.0, None), (10, 10, None), (80, -170, None)):
+            self.assertEqual(coverage.region_at(lat, lng), name)
+        self.assertTrue(all(coverage.totals().values()))
+        self.assertEqual([coverage.enough(r) for r in (None, 0, .499, .5, 1)], [False, False, False, True, True])
+
+    def test_score_is_hidden_where_data_is_missing(self):
+        spot, other = (34.311, 126.755), (37.4979, 127.0276)  # 완도군, 서초구
+        need = math.ceil(coverage.totals()["전남 완도군"] * coverage.MIN_RATE)
+        path = Path(TMP.name) / "count.csv"
+        c = self.client()
+
+        def load(cameras):
+            path.write_text("설치목적구분,카메라대수,위도,경도\n"
+                            f"생활방범,{cameras},{spot[0]},{spot[1]}\n" * 2  # 똑같은 행은 한 번만 센다
+                            + f"쓰레기단속,9999,{spot[0]},{spot[1]}\n"
+                            f"생활방범,1,{other[0]},{other[1]}\n", encoding="utf-8-sig")
+            import_data.load("cctv", path)
+            return [c.call("GET", f"/api/area?lat={lat}&lng={lng}")[1] for lat, lng in (spot, other)]
+
+        low, _ = load(need - 1)
+        self.assertEqual((low["score"], low["rank"], low["region"]["name"]), (None, None, "전남 완도군"))
+        self.assertEqual((low["types"][0]["count"], low["types"][0]["score"]), (2, None))  # 개수는 그대로 보여준다
+        high, seocho = load(need)
+        self.assertGreater(high["score"], 0)
+        self.assertEqual((high["rank"], high["totalAreas"]), (1, sum(
+            1 for a in self.cells() if coverage.region_at(a[0] + .005, a[1] + .005) == "전남 완도군")))
+        self.assertIsNone(seocho["score"])
+        items = c.call("GET", "/api/areas?s=37.49&w=127.02&n=37.5&e=127.03")[1]["items"]
+        self.assertEqual([i[2] for i in items if i[:2] == [37.49, 127.02]], [None])
+
+        def route(lat, lng):
+            line = [[lat, lng], [lat + .001, lng]]
+            return c.call("POST", "/api/route/score", {"routes": [line]})[1]["lowData"]
+        self.assertEqual((route(*spot), route(*other)), ([], ["서울 서초구"]))
+        self.assertIsNone(c.call("GET", "/api/area?lat=37&lng=130")[1]["region"]["name"])
+
+    def cells(self):
+        con = db.connect()
+        rows = [tuple(r) for r in con.execute("SELECT area_latitude, area_longitude FROM AREA_TB")]
+        con.close()
+        return rows
+
+    def test_sample_data_is_not_hidden(self):
+        path = Path(TMP.name) / "sample.db"
+        db.init(path)
+        con = db.connect(path)
+        area = server.area_detail(con, None, {"lat": "37.4018", "lng": "126.9228"}, {})
+        con.close()
+        self.assertGreater(area["score"], 0)
+        self.assertIsNone(area["region"])
 
     def test_existing_db_gets_new_points_and_view(self):
         path = Path(TMP.name) / "old.db"

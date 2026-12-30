@@ -87,11 +87,14 @@ const drawMap = guard(async () => {
       marker.bindTooltip(NAMES[type]).addTo(layers.infra);
     }
   } else {
-    note.textContent = "색이 진할수록 방범 시설 점수가 높은 구역입니다. 확대하면 시설이 보입니다.";
+    const low = data.items.some(([, , score]) => score === null);
+    note.textContent = "색이 진할수록 방범 시설 점수가 높은 구역입니다. "
+      + (low ? "회색 점선은 데이터가 부족해 점수가 없는 구역입니다." : "확대하면 시설이 보입니다.");
     for (const [lat, lng, score] of data.items) {
-      L.rectangle([[lat, lng], [lat + 0.01, lng + 0.01]], { color: "#0a6b4f", weight: 1,
-        fillOpacity: 0.05 + 0.6 * score / 100 })
-        .bindTooltip(`구역 점수 ${score}점`).addTo(layers.areas);
+      L.rectangle([[lat, lng], [lat + 0.01, lng + 0.01]], score === null
+        ? { color: "#6b7570", weight: 1, dashArray: "3 4", fillOpacity: 0.08 }
+        : { color: "#0a6b4f", weight: 1, fillOpacity: 0.05 + 0.6 * score / 100 })
+        .bindTooltip(score === null ? "데이터 부족" : `구역 점수 ${score}점`).addTo(layers.areas);
     }
   }
 });
@@ -193,6 +196,14 @@ async function viewAround() {
     <p class="muted">점수는 누른 곳 둘레의 CCTV, 비상벨, 파출소 수로 계산합니다.</p>`;
 }
 
+function lowDataNote({ region, minRate }) {
+  const why = !region.name ? "어느 시군구인지 확인할 수 없는 곳입니다."
+    : region.rate === null ? `${esc(region.name)}의 전체 CCTV 수를 확인할 수 없습니다.`
+    : `${esc(region.name)}의 CCTV는 약 ${Math.floor(region.rate * 100)}%만 공개되어 있습니다.`;
+  return `<p class="score nodata">데이터 부족</p>
+    <p>${why} ${minRate * 100}% 이상 공개된 지역만 점수를 보여 드립니다. 위험한 곳이라는 뜻은 아닙니다.</p>`;
+}
+
 async function showArea(lat, lng) {
   const a = await api("GET", `/api/area?lat=${lat}&lng=${lng}`);
   if (state.tab !== "around") return;
@@ -201,15 +212,16 @@ async function showArea(lat, lng) {
   L.circleMarker([lat, lng], { radius: 6, color: "#17251f", weight: 3, fillColor: "#fff",
     fillOpacity: 1, interactive: false }).addTo(layers.tab);
   const empty = a.types.every(t => !t.count);
+  const low = a.score === null;
   panel.innerHTML = `${sampleNote()}<h1>주변 ${a.radius}m 안전점수</h1>
-    <p class="score">${a.score}<small>점 / ${a.maxScore}점</small></p>
+    ${low ? lowDataNote(a) : `<p class="score">${a.score}<small>점 / ${a.maxScore}점</small></p>
     <p class="muted">${empty ? "등록된 시설이 없습니다. 데이터가 없는 지역일 수 있습니다."
-      : a.rank ? `이곳이 속한 1km 구역은 시설이 등록된 ${a.totalAreas.toLocaleString()}곳 중 ${a.rank.toLocaleString()}위` : ""}</p>
-    <table><thead><tr><th>시설</th><th>개수</th><th>점수</th></tr></thead><tbody>
+      : a.rank ? `이곳이 속한 1km 구역은 시설이 등록된 ${a.totalAreas.toLocaleString()}곳 중 ${a.rank.toLocaleString()}위` : ""}</p>`}
+    <table><thead><tr><th>시설</th><th>${low ? "공개된 개수" : "개수"}</th>${low ? "" : "<th>점수</th>"}</tr></thead><tbody>
     ${a.types.map(t => `<tr><td><i class="dot ${t.type}"></i>${esc(t.name)}</td><td>${t.count}</td>
-      <td>${t.score.toFixed(1)}</td></tr>`).join("")}</tbody></table>
-    <p class="muted">같은 시설이 몰려 있으면 하나가 더하는 점수는 줄어듭니다. 시설이 갖춰진 정도를 나타내며
-      범죄가 적다는 뜻은 아닙니다.</p>
+      ${low ? "" : `<td>${t.score.toFixed(1)}</td>`}</tr>`).join("")}</tbody></table>
+    <p class="muted">${low ? "실제 시설은 이보다 많을 수 있습니다." : `같은 시설이 몰려 있으면 하나가 더하는 점수는 줄어듭니다.
+      시설이 갖춰진 정도를 나타내며 범죄가 적다는 뜻은 아닙니다.`}</p>
     <h2>누른 곳에서 가장 가까운 시설</h2>
     ${a.nearest.length ? `<div class="row">${a.nearest.map((n, i) => `<button data-i="${i}">
       <i class="dot ${n.type}"></i>${esc(n.name)} ${meters(n.distance)}</button>`).join("")}</div>
@@ -292,7 +304,7 @@ async function findRoute() {
   }
 }
 
-function showRoutes(paths, { results, safest, shortest }) {
+function showRoutes(paths, { results, safest, shortest, lowData }) {
   showEnds();
   const same = safest === shortest;
   if (!same) L.polyline(paths[shortest], { color: "#5d6662", weight: 5, dashArray: "2 9" }).addTo(layers.tab);
@@ -304,6 +316,8 @@ function showRoutes(paths, { results, safest, shortest }) {
     ["시설 점수", r => r.score]];
   $("#routes").innerHTML = `<h2>${same ? "최단 경로의 시설 점수가 가장 높습니다"
       : `${meters(s.length - q.length)} 더 걷고 시설이 많은 길로 갑니다`}</h2>
+    ${lowData.length ? `<p class="sample">${lowData.map(esc).join(", ")}: CCTV 공개 데이터가 부족합니다.
+      공개된 시설만으로 비교한 결과이니 참고만 하세요.</p>` : ""}
     <table><thead><tr><th></th><th>안심 경로 (초록)</th>${same ? "" : "<th>최단 경로 (점선)</th>"}</tr></thead>
     <tbody>${rows.map(([name, f]) => `<tr><th>${name}</th><td>${f(s)}</td>${same ? "" : `<td>${f(q)}</td>`}</tr>`).join("")}
     </tbody></table><p class="muted">후보 ${results.length}개를 비교했습니다. 시설 수에 따른 점수이며 안전을 보장하지 않습니다.</p>`;

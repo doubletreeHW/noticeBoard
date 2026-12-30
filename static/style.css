@@ -49,6 +49,7 @@ button.primary:hover { background: #07543e; }
 .muted { color: var(--muted); font-size: 14px; }
 .sample { background: #fff2cf; color: #553c00; padding: 8px 12px; border-radius: 8px; font-size: 14px; }
 .score { font-size: 44px; font-weight: 800; line-height: 1.1; font-variant-numeric: tabular-nums; }
+.score.nodata { font-size: 32px; color: var(--muted); }
 .score small { font-size: 17px; font-weight: 400; }
 table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 td, th { padding: 8px 0; border-bottom: 1px solid var(--line); text-align: right; font-weight: 400; }

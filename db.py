@@ -1,7 +1,7 @@
 """데이터베이스 계층: 스키마, 구역 계산, 샘플 데이터.
 
 테이블/컬럼 이름은 과제1 ERD(USER_TB, REPORT_TB, LOCATION_TB, AREA_TB,
-INFRA_TYPE_TB, INFRA_TB)를 따른다. MySQL용 DDL은 schema_mysql.sql 참고.
+INFRA_TYPE_TB, INFRA_TB)를 따르고, 그 뒤에 더한 테이블은 DESIGN.md에 적었다. MySQL용 DDL은 schema_mysql.sql 참고.
 """
 import hashlib
 import hmac
@@ -13,6 +13,8 @@ import sqlite3
 from datetime import datetime, timedelta
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
+
+import coverage
 
 DB_PATH = Path(os.environ.get("SAFEAPP_DB", Path(__file__).parent / "safeapp.db"))
 ADMIN_ID = "admin"  # ERD에 권한 컬럼이 없어 예약 ID로 관리자를 구분한다
@@ -116,6 +118,11 @@ CREATE TABLE IF NOT EXISTS AREA_TB (
   area_latitude  DECIMAL(5,2) NOT NULL,
   area_longitude DECIMAL(5,2) NOT NULL,
   UNIQUE (area_latitude, area_longitude)
+);
+CREATE TABLE IF NOT EXISTS REGION_TB (  -- 시군구별 CCTV 공개 현황
+  region_name VARCHAR(30) PRIMARY KEY,
+  cctv_total  INT         NULL,               -- 통합관제센터의 카메라 대수 (모르면 NULL)
+  cctv_open   INT         NOT NULL DEFAULT 0  -- 넣은 공개 파일에 있는 카메라 대수
 );
 CREATE TABLE IF NOT EXISTS INFRA_TYPE_TB (
   type_id    VARCHAR(5)  PRIMARY KEY,
@@ -242,6 +249,10 @@ def init(path=None, seed=True):
             " ON CONFLICT(type_id) DO UPDATE SET type_point=excluded.type_point",
             [(t, name, MODEL["points"][t]) for t, name in
              ((CCTV, "CCTV"), (BELL, "비상벨"), (POLICE, "파출소"))])
+        con.executemany(
+            "INSERT INTO REGION_TB(region_name, cctv_total) VALUES (?,?)"
+            " ON CONFLICT(region_name) DO UPDATE SET cctv_total=excluded.cctv_total",
+            coverage.totals().items())
     empty = not con.execute("SELECT 1 FROM USER_TB LIMIT 1").fetchone()
     if seed and empty:
         with con:
