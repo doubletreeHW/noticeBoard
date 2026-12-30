@@ -2,21 +2,43 @@
 import json
 import math
 import os
+import re
+import sqlite3
 import tempfile
 import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import date
 from pathlib import Path
 
 TMP = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ["SAFEAPP_DB"] = str(Path(TMP.name) / "test.db")
 os.environ.pop("SMTP_HOST", None)
 
+import common  # noqa: E402
 import db  # noqa: E402
 import import_data  # noqa: E402
+import members  # noqa: E402
 import server  # noqa: E402
 import train_score  # noqa: E402
+
+
+MAILS = []  # 보낸 메일 (받는 사람, 제목, 본문)
+
+
+def fake_mail(to, subject, body):
+    MAILS.append((to, subject, body))
+    return "not_configured"
+
+
+common.send_mail = fake_mail
+
+
+def born(years):
+    """오늘 만 years세가 되는 생년월일."""
+    today = date.today()
+    return date(today.year - years, today.month, min(today.day, 28)).isoformat()
 
 
 class Client:
@@ -34,7 +56,16 @@ class Client:
         with res:
             if res.headers.get("Set-Cookie"):
                 self.cookie = res.headers["Set-Cookie"].split(";")[0]
+            self.set_cookie = res.headers.get("Set-Cookie")
             return res.status, json.loads(res.read())
+
+    def verify(self, purpose, email, **extra):
+        """인증번호를 받아 입력하고 (verifyId, 응답)을 돌려준다."""
+        common.LIMITS.clear()
+        sent = self.call("POST", "/api/verify/send", {"purpose": purpose, "email": email, **extra})[1]
+        code = re.search(r"\d{6}", MAILS[-1][2]).group(0)
+        return sent["verifyId"], self.call("POST", "/api/verify/check",
+                                           {"verifyId": sent["verifyId"], "code": code})[1]
 
     def login(self, uid):
         assert self.call("POST", "/api/login", {"id": uid, "password": "safe1234"})[0] == 200
@@ -58,8 +89,10 @@ class AppTest(unittest.TestCase):
 
     def join(self, uid, **extra):
         c = self.client()
-        body = {"id": uid, "password": "safe1234", "name": "테스트", "email": "t@example.com",
-                "birth": "2000-01-01", **extra}
+        proof, _ = c.verify("signup", extra.pop("email", f"{uid}@test.example").lower())
+        agree = {"terms": True, "privacy": True, "location": extra.pop("locationAgree", False)}
+        body = {"id": uid, "password": "safe1234", "name": "테스트", "birth": "2000-01-01",
+                "verifyId": proof, "agree": agree, **extra}
         return c, c.call("POST", "/api/signup", body)
 
     def test_cell_has_no_float_error(self):
@@ -70,9 +103,16 @@ class AppTest(unittest.TestCase):
     def test_signup_login(self):
         c, (status, res) = self.join("newbie")
         self.assertEqual((status, res["user"]["id"]), (200, "newbie"))
-        self.assertEqual(self.join("newbie")[1][0], 409)
+        self.assertEqual(self.join("newbie", email="other@test.example")[1][0], 409)
+        self.assertEqual(self.join("newbie2", email="NEWBIE@test.example")[1][0], 409)  # 이메일 하나에 계정 하나
         self.assertEqual(self.join("Admin")[1][0], 409)
-        self.assertEqual(self.join("shortpw", password="1")[1][0], 400)
+        for bad in ("short1", "onlyletters", "12345678", "qwer1234", "xbadpw_1x"):
+            self.assertEqual(self.join("badpw_1", password=bad)[1][0], 400, bad)
+        self.assertEqual(self.join("kid_13", birth=born(13))[1][0], 403)
+        self.assertEqual(self.join("noagree", agree={"terms": True})[1][0], 400)
+        self.assertEqual(self.client().call("POST", "/api/signup", {
+            "id": "noverify", "password": "safe1234", "name": "a", "birth": "2000-01-01",
+            "agree": {"terms": True, "privacy": True}})[0], 400)
         self.assertEqual(c.call("POST", "/api/login", {"id": "newbie", "password": "x"})[0], 401)
         c.call("POST", "/api/logout", {})
         self.assertIsNone(c.call("GET", "/api/me")[1]["user"])
@@ -130,15 +170,185 @@ class AppTest(unittest.TestCase):
 
     def test_login_limit(self):
         self.join("target")
+        common.LIMITS.clear()
         c, wrong = self.client(), {"id": "target", "password": "wrong"}
         right = {"id": "target", "password": "safe1234"}
-        for _ in range(server.LOGIN_MAX_ID - 1):
+        for _ in range(members.LOGIN_MAX_ID - 1):
             self.assertEqual(c.call("POST", "/api/login", wrong)[0], 401)
         self.assertEqual(c.call("POST", "/api/login", right)[0], 200)  # 성공하면 횟수가 초기화된다
-        for _ in range(server.LOGIN_MAX_ID):
+        for _ in range(members.LOGIN_MAX_ID):
             self.assertEqual(c.call("POST", "/api/login", wrong)[0], 401)
         self.assertEqual(c.call("POST", "/api/login", right)[0], 429)
         self.client().login("parent1")  # 다른 아이디는 영향을 받지 않는다
+
+    def test_code_is_limited_and_single_use(self):
+        c = self.client()
+        common.LIMITS.clear()
+        ask = {"purpose": "signup", "email": "code@test.example"}
+        vid = c.call("POST", "/api/verify/send", ask)[1]["verifyId"]
+        code = re.search(r"\d{6}", MAILS[-1][2]).group(0)
+        self.assertEqual(c.call("POST", "/api/verify/send", ask)[0], 429)  # 1분에 한 번만
+        wrong = "000000" if code != "000000" else "111111"
+        for _ in range(members.CODE_TRIES):
+            self.assertEqual(c.call("POST", "/api/verify/check", {"verifyId": vid, "code": wrong})[0], 400)
+        self.assertEqual(c.call("POST", "/api/verify/check", {"verifyId": vid, "code": code})[0], 400)
+
+        proof, _ = c.verify("signup", "once@test.example")
+        body = {"id": "once_1", "password": "safe1234", "name": "a", "birth": "2000-01-01", "verifyId": proof,
+                "agree": {"terms": True, "privacy": True}}
+        self.assertEqual(c.call("POST", "/api/signup", {**body, "password": "x"})[0], 400)  # 실패하면 다시 쓸 수 있다
+        self.assertEqual(c.call("POST", "/api/signup", body)[0], 200)
+        self.assertEqual(c.call("POST", "/api/signup", {**body, "id": "once_2"})[0], 400)
+        con = db.connect()  # 만료된 번호
+        proof, _ = c.verify("signup", "late@test.example")
+        with con:
+            con.execute("UPDATE VERIFY_TB SET expires_at='2020-01-01 00:00:00' WHERE verify_id=?", (proof,))
+        self.assertEqual(c.call("POST", "/api/signup", {**body, "id": "late_1", "verifyId": proof})[0], 400)
+        con.close()
+
+    def test_find_id_and_reset_password(self):
+        old, _ = self.join("forgot")
+        c = self.client()
+        self.assertEqual([a["id"] for a in c.verify("find", "forgot@test.example")[1]["accounts"]], ["forgot"])
+        self.assertEqual(c.verify("find", "nobody@test.example")[1]["accounts"], [])
+        # 아이디와 이메일이 맞지 않으면 같은 응답을 주되 메일은 보내지 않는다
+        common.LIMITS.clear()
+        count = len(MAILS)
+        status, res = c.call("POST", "/api/verify/send", {"purpose": "reset", "id": "forgot", "email": "x@test.example"})
+        self.assertEqual((status, set(res), len(MAILS)), (200, {"verifyId", "minutes", "devMail"}, count))
+        other, _ = c.verify("find", "forgot@test.example")  # 다른 목적의 인증은 쓸 수 없다
+        self.assertEqual(c.call("POST", "/api/password/reset", {"verifyId": other, "password": "brand-new-9"})[0], 400)
+        proof, _ = c.verify("reset", "forgot@test.example", id="forgot")
+        self.assertEqual(c.call("POST", "/api/password/reset", {"verifyId": proof, "password": "brand-new-9"})[0], 200)
+        self.assertIsNone(old.call("GET", "/api/me")[1]["user"])  # 쓰던 기기는 로그아웃된다
+        self.assertEqual(c.call("POST", "/api/login", {"id": "forgot", "password": "safe1234"})[0], 401)
+        self.assertEqual(c.call("POST", "/api/login", {"id": "Forgot@test.example", "password": "brand-new-9"})[0], 200)
+
+    def test_sessions_and_password_change(self):
+        a, _ = self.join("devices")
+        b, stranger = self.client(), self.client().login("parent1")
+        b.call("POST", "/api/login", {"id": "devices", "password": "safe1234", "keep": True})
+        self.assertIn(f"Max-Age={members.KEEP_DAYS * 86400}", b.set_cookie)
+        self.assertIn("HttpOnly", b.set_cookie)
+        items = a.call("GET", "/api/sessions")[1]["items"]
+        self.assertEqual(sorted(s["current"] for s in items), [False, True])
+        other = next(s["id"] for s in items if not s["current"])
+        stranger.call("DELETE", "/api/sessions", {"id": other})  # 남의 기기는 끊을 수 없다
+        self.assertIsNotNone(b.call("GET", "/api/me")[1]["user"])
+        a.call("DELETE", "/api/sessions", {"id": other})
+        self.assertIsNone(b.call("GET", "/api/me")[1]["user"])
+        b.login("devices")
+        change = {"current": "wrong", "password": "brand-new-9"}
+        self.assertEqual(a.call("PUT", "/api/password", change)[0], 403)
+        self.assertEqual(a.call("PUT", "/api/password", {**change, "current": "safe1234"})[0], 200)
+        self.assertIsNotNone(a.call("GET", "/api/me")[1]["user"])
+        self.assertIsNone(b.call("GET", "/api/me")[1]["user"])
+        con = db.connect()
+        self.assertNotIn(a.cookie.split("=")[1], [r[0] for r in con.execute("SELECT token_hash FROM SESSION_TB")])
+        with con:
+            con.execute("UPDATE SESSION_TB SET expires_at='2020-01-01 00:00:00' WHERE user_id='devices'")
+        con.close()
+        self.assertIsNone(a.call("GET", "/api/me")[1]["user"])
+
+    def test_profile_email_contacts_places(self):
+        c, _ = self.join("profile")
+        other, _ = self.join("profile2")
+        me = c.call("PATCH", "/api/me", {"name": "새이름", "phone": "01012345678"})[1]["user"]
+        self.assertEqual((me["name"], me["phone"]), ("새이름", "010-1234-5678"))
+        self.assertEqual(c.call("PATCH", "/api/me", {"phone": "123"})[0], 400)
+        for email, password, expected in (("new@test.example", "nope", 403), ("profile2@test.example", "safe1234", 409),
+                                          ("new@test.example", "safe1234", 200)):
+            proof, _ = c.verify("email", email)
+            self.assertEqual(c.call("PUT", "/api/email", {"verifyId": proof, "password": password})[0], expected)
+        proof, _ = c.verify("email", "steal@test.example")
+        self.assertEqual(other.call("PUT", "/api/email", {"verifyId": proof, "password": "safe1234"})[0], 400)
+
+        self.assertEqual(self.client().call("GET", "/api/contacts")[0], 401)
+        self.assertEqual(c.call("POST", "/api/contacts", {"name": "엄마", "phone": ""})[0], 400)
+        item = c.call("POST", "/api/contacts", {"name": "엄마", "phone": "02-123-4567"})[1]["items"][0]
+        self.assertEqual(item["phone"], "02-123-4567")
+        other.call("DELETE", "/api/contacts", {"id": item["id"]})
+        self.assertEqual(len(c.call("GET", "/api/contacts")[1]["items"]), 1)
+        self.assertEqual(c.call("DELETE", "/api/contacts", {"id": item["id"]})[1]["items"], [])
+        for i in range(members.MAX_PLACES):
+            c.call("POST", "/api/places", {"name": f"곳{i}", "lat": 37.4, "lng": 126.9})
+        self.assertEqual(c.call("POST", "/api/places", {"name": "초과", "lat": 37.4, "lng": 126.9})[0], 409)
+        self.assertEqual(other.call("GET", "/api/places")[1]["items"], [])
+
+    def test_minor_account_is_managed_by_parent(self):
+        mom, _ = self.join("mom_2")
+        kid = {"id": "kid_2", "password": "safe1234", "name": "아이", "birth": born(10), "consent": True}
+        self.assertEqual(mom.call("POST", "/api/children", {**kid, "consent": False})[0], 400)
+        self.assertEqual(mom.call("POST", "/api/children", {**kid, "birth": born(14)})[0], 400)
+        teen, _ = self.join("teen_1", birth=born(15))
+        self.assertEqual(teen.call("POST", "/api/children", kid)[0], 403)
+        self.assertEqual(mom.call("POST", "/api/children", kid)[0], 200)
+        child = self.client().login("kid_2")
+        self.assertEqual(child.call("POST", "/api/location", {"lat": 37.4, "lng": 126.9})[0], 200)
+        self.assertEqual(child.call("PATCH", "/api/me", {"parentId": None})[0], 403)
+        self.assertEqual(child.call("DELETE", "/api/me", {"password": "safe1234"})[0], 403)
+        self.assertEqual(mom.call("PATCH", "/api/children", {"id": "kid_2", "accept": False})[0], 403)
+        self.assertEqual(mom.call("DELETE", "/api/me", {"password": "safe1234"})[0], 409)
+        self.assertEqual(teen.call("DELETE", "/api/children", {"id": "kid_2", "password": "safe1234"})[0], 404)
+        con = db.connect()
+        self.assertEqual({r[0] for r in con.execute("SELECT agreed_by FROM AGREEMENT_TB WHERE user_id='kid_2'")}, {"mom_2"})
+        con.close()
+        self.assertEqual(mom.call("DELETE", "/api/children", {"id": "kid_2", "password": "bad"})[0], 403)
+        self.assertEqual(mom.call("DELETE", "/api/children", {"id": "kid_2", "password": "safe1234"})[0], 200)
+        self.assertIsNone(child.call("GET", "/api/me")[1]["user"])
+
+    def test_withdraw(self):
+        c, _ = self.join("leaver")
+        kid, _ = self.join("kid_3", locationAgree=True)
+        kid.call("PATCH", "/api/me", {"parentId": "leaver"})
+        c.call("PATCH", "/api/children", {"id": "kid_3", "accept": True})
+        kid.call("POST", "/api/location", {"lat": 37.4, "lng": 126.9})
+        rid = c.call("POST", "/api/reports", {"category": "기타", "title": "남는 제보", "content": "c",
+                                              "lat": 37.4, "lng": 126.9})[1]["id"]
+        self.assertEqual(c.call("DELETE", "/api/me", {"password": "bad"})[0], 403)
+        self.assertEqual(c.call("DELETE", "/api/me", {"password": "safe1234"})[0], 200)
+        self.assertEqual(c.call("GET", "/api/sessions")[0], 401)
+        me = kid.call("GET", "/api/me")[1]["user"]
+        self.assertEqual((me["parentId"], me["parentAccepted"]), (None, False))
+        report = next(r for r in self.client().call("GET", "/api/reports")[1]["items"] if r["id"] == rid)
+        self.assertFalse(report["mine"])  # 로그인하지 않은 사람의 제보로 보이면 안 된다
+        admin = self.client().login("admin")
+        self.assertEqual(admin.call("PATCH", "/api/reports", {"id": rid, "status": "완료"})[1], {"mail": "off"})
+        self.assertEqual(admin.call("DELETE", "/api/me", {"password": "safe1234"})[0], 403)
+        con = db.connect()
+        for table, column in (("USER_TB", "user_id"), ("SESSION_TB", "user_id"), ("AGREEMENT_TB", "user_id")):
+            self.assertIsNone(con.execute(f"SELECT 1 FROM {table} WHERE {column}='leaver'").fetchone())
+        self.assertIsNone(con.execute("SELECT 1 FROM LOCATION_TB WHERE regist_id='kid_3'").fetchone())
+        con.close()
+
+    def test_old_member_db_is_migrated(self):
+        path = Path(TMP.name) / "member_old.db"
+        con = sqlite3.connect(path)
+        con.executescript("""
+            CREATE TABLE USER_TB (user_id VARCHAR(20) PRIMARY KEY, user_pw VARCHAR(255) NOT NULL,
+              user_name VARCHAR(20) NOT NULL, birth_date DATE NOT NULL, email VARCHAR(100) NOT NULL,
+              parents_id VARCHAR(20) NULL REFERENCES USER_TB(user_id) ON DELETE SET NULL, created_at DATETIME NOT NULL,
+              location_agree BOOLEAN NOT NULL DEFAULT 0, parents_accepted BOOLEAN NOT NULL DEFAULT 0);
+            CREATE TABLE REPORT_TB (report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+              user_id VARCHAR(20) NOT NULL REFERENCES USER_TB(user_id), report_category VARCHAR(20) NOT NULL,
+              report_title VARCHAR(50) NOT NULL, report_content TEXT NOT NULL, report_location VARCHAR(255) NOT NULL,
+              report_date DATETIME NOT NULL, report_status VARCHAR(20) NOT NULL DEFAULT '대기');
+            INSERT INTO USER_TB VALUES ('a','x','에이','2000-01-01','same@e.com',NULL,'2025-01-01 00:00:00',1,0),
+              ('b','x','비','2000-01-01','same@e.com','a','2025-01-01 00:00:00',1,1);
+            INSERT INTO REPORT_TB VALUES (7,'a','기타','제목','내용','37.4,126.9','2025-01-01 00:00:00','진행');""")
+        con.close()
+        db.init(path)
+        db.init(path)  # 두 번 실행해도 문제없다
+        con = db.connect(path)
+        self.assertEqual([tuple(r) for r in con.execute(
+            "SELECT user_id, parents_id, parents_accepted, email_verified, notify_agree FROM USER_TB")],
+            [("a", None, 0, 0, 1), ("b", "a", 1, 0, 1)])
+        with con:
+            con.execute("DELETE FROM USER_TB WHERE user_id='a'")
+        self.assertEqual(tuple(con.execute("SELECT report_id, user_id, report_status FROM REPORT_TB").fetchone()),
+                         (7, None, "진행"))
+        con.close()
+        self.assertEqual(len(list(Path(TMP.name).glob("member_old-backup-*.db"))), 1)
 
     def test_edit_and_delete_report(self):
         c, _ = self.join("writer")

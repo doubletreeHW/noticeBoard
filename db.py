@@ -23,6 +23,19 @@ CATEGORIES = ("가로등 고장", "방범 사각지대", "시설물 파손", "�
 MODEL = json.loads((Path(__file__).parent / "score_model.json").read_text(encoding="utf-8"))  # train_score.py 결과
 SCORE_RADIUS_M = MODEL["radius"]  # 안전점수를 셀 때 보는 반경
 
+REPORT_TABLE = """
+CREATE TABLE IF NOT EXISTS REPORT_TB (
+  report_id       INTEGER      PRIMARY KEY AUTOINCREMENT,
+  user_id         VARCHAR(20)  NULL REFERENCES USER_TB(user_id) ON DELETE SET NULL,  -- 탈퇴하면 NULL
+  report_category VARCHAR(20)  NOT NULL,
+  report_title    VARCHAR(50)  NOT NULL,
+  report_content  TEXT         NOT NULL,
+  report_location VARCHAR(255) NOT NULL,
+  report_date     DATETIME     NOT NULL,
+  report_status   VARCHAR(20)  NOT NULL DEFAULT '대기'
+                  CHECK (report_status IN ('대기','진행','완료'))
+);
+"""
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS USER_TB (
   user_id        VARCHAR(20)  PRIMARY KEY,
@@ -34,19 +47,61 @@ CREATE TABLE IF NOT EXISTS USER_TB (
   created_at     DATETIME     NOT NULL,
   location_agree BOOLEAN      NOT NULL DEFAULT 0,
   parents_accepted BOOLEAN    NOT NULL DEFAULT 0,  -- 보호자가 등록 요청을 수락했는지
+  phone          VARCHAR(13)  NULL,
+  email_verified BOOLEAN      NOT NULL DEFAULT 0,  -- 인증한 이메일만 로그인에 쓸 수 있다
+  notify_agree   BOOLEAN      NOT NULL DEFAULT 1,  -- 제보 처리 결과 메일 수신
+  last_login_at  DATETIME     NULL,
+  password_changed_at DATETIME NULL,
   CHECK (parents_id IS NULL OR parents_id <> user_id)
 );
-CREATE TABLE IF NOT EXISTS REPORT_TB (
-  report_id       INTEGER      PRIMARY KEY AUTOINCREMENT,
-  user_id         VARCHAR(20)  NOT NULL REFERENCES USER_TB(user_id),
-  report_category VARCHAR(20)  NOT NULL,
-  report_title    VARCHAR(50)  NOT NULL,
-  report_content  TEXT         NOT NULL,
-  report_location VARCHAR(255) NOT NULL,
-  report_date     DATETIME     NOT NULL,
-  report_status   VARCHAR(20)  NOT NULL DEFAULT '대기'
-                  CHECK (report_status IN ('대기','진행','완료'))
+CREATE UNIQUE INDEX IF NOT EXISTS UQ_USER_EMAIL ON USER_TB(email) WHERE email_verified = 1;
+CREATE TABLE IF NOT EXISTS SESSION_TB (  -- 로그인된 기기
+  session_id   INTEGER     PRIMARY KEY AUTOINCREMENT,
+  token_hash   CHAR(64)    NOT NULL UNIQUE,
+  user_id      VARCHAR(20) NOT NULL REFERENCES USER_TB(user_id) ON DELETE CASCADE,
+  device       VARCHAR(50) NOT NULL,
+  keep_login   BOOLEAN     NOT NULL,
+  created_at   DATETIME    NOT NULL,
+  last_used_at DATETIME    NOT NULL,
+  expires_at   DATETIME    NOT NULL
 );
+CREATE INDEX IF NOT EXISTS IX_SESSION_USER ON SESSION_TB(user_id);
+CREATE TABLE IF NOT EXISTS VERIFY_TB (  -- 이메일 인증번호
+  verify_id   VARCHAR(40)  PRIMARY KEY,
+  purpose     VARCHAR(10)  NOT NULL CHECK (purpose IN ('signup','find','reset','email')),
+  email       VARCHAR(100) NOT NULL,
+  user_id     VARCHAR(20)  NULL REFERENCES USER_TB(user_id) ON DELETE CASCADE,
+  code_hash   CHAR(64)     NOT NULL,
+  tries       INT          NOT NULL DEFAULT 0,
+  created_at  DATETIME     NOT NULL,
+  expires_at  DATETIME     NOT NULL,
+  verified_at DATETIME     NULL
+);
+CREATE TABLE IF NOT EXISTS AGREEMENT_TB (  -- 약관 동의·철회 이력
+  agreement_id  INTEGER     PRIMARY KEY AUTOINCREMENT,
+  user_id       VARCHAR(20) NOT NULL REFERENCES USER_TB(user_id) ON DELETE CASCADE,
+  agree_type    VARCHAR(10) NOT NULL CHECK (agree_type IN ('terms','privacy','location')),
+  agree_version VARCHAR(10) NOT NULL,
+  agreed        BOOLEAN     NOT NULL,
+  agreed_by     VARCHAR(20) NOT NULL,  -- 만 14세 미만이면 보호자 ID
+  agreed_at     DATETIME    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS IX_AGREEMENT_USER ON AGREEMENT_TB(user_id);
+CREATE TABLE IF NOT EXISTS CONTACT_TB (  -- 비상 연락처
+  contact_id    INTEGER     PRIMARY KEY AUTOINCREMENT,
+  user_id       VARCHAR(20) NOT NULL REFERENCES USER_TB(user_id) ON DELETE CASCADE,
+  contact_name  VARCHAR(20) NOT NULL,
+  contact_phone VARCHAR(13) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS IX_CONTACT_USER ON CONTACT_TB(user_id);
+CREATE TABLE IF NOT EXISTS PLACE_TB (  -- 자주 가는 곳
+  place_id        INTEGER       PRIMARY KEY AUTOINCREMENT,
+  user_id         VARCHAR(20)   NOT NULL REFERENCES USER_TB(user_id) ON DELETE CASCADE,
+  place_name      VARCHAR(20)   NOT NULL,
+  place_latitude  DECIMAL(10,7) NOT NULL,
+  place_longitude DECIMAL(10,7) NOT NULL
+);
+CREATE INDEX IF NOT EXISTS IX_PLACE_USER ON PLACE_TB(user_id);
 CREATE TABLE IF NOT EXISTS LOCATION_TB (
   location_id     INTEGER       PRIMARY KEY AUTOINCREMENT,
   regist_id       VARCHAR(20)   NOT NULL REFERENCES USER_TB(user_id) ON DELETE CASCADE,
@@ -103,14 +158,25 @@ def now():
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
+def later(**delta):
+    """지금부터 delta만큼 뒤의 시각. (음수면 그만큼 전)"""
+    return (datetime.now() + timedelta(**delta)).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def location_cutoff():
     """이 시각보다 오래된 위치 기록은 보여주지 않고 삭제한다."""
-    return (datetime.now() - timedelta(hours=LOCATION_KEEP_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+    return later(hours=-LOCATION_KEEP_HOURS)
 
 
 def purge_locations(con):
     with con:
         return con.execute("DELETE FROM LOCATION_TB WHERE timestamp < ?", (location_cutoff(),)).rowcount
+
+
+def purge_expired(con):
+    with con:
+        con.execute("DELETE FROM SESSION_TB WHERE expires_at < ?", (now(),))
+        con.execute("DELETE FROM VERIFY_TB WHERE expires_at < ?", (now(),))
 
 
 def hash_pw(password, salt=None):
@@ -168,7 +234,8 @@ def is_sample(con):
 def init(path=None, seed=True):
     """스키마를 만들고, 비어 있는 DB라면 시연용 계정과 가상 시설을 넣는다."""
     con = connect(path)
-    con.executescript(SCHEMA)
+    migrate(con, Path(path or DB_PATH))
+    con.executescript(REPORT_TABLE + SCHEMA)
     with con:  # 다시 학습한 배점이 기존 DB에도 반영되게 한다
         con.executemany(
             "INSERT INTO INFRA_TYPE_TB VALUES (?,?,?)"
@@ -182,13 +249,43 @@ def init(path=None, seed=True):
     con.close()
 
 
+def migrate(con, path):
+    """회원 기능을 넓히기 전에 만든 DB를 새 구조로 바꾼다. 바꾸기 전에 사본을 남긴다."""
+    columns = {r["name"] for r in con.execute("PRAGMA table_info(USER_TB)")}
+    if not columns or "email_verified" in columns:
+        return
+    copy = path.with_name(f"{path.stem}-backup-{datetime.now():%Y%m%d-%H%M%S}.db")
+    backup = sqlite3.connect(copy)
+    con.backup(backup)
+    backup.close()
+    print(f"DB 구조를 새로 바꿉니다. 이전 DB는 {copy.name}에 보관했습니다.", flush=True)
+    try:
+        con.executescript(
+            "BEGIN IMMEDIATE;"
+            "ALTER TABLE USER_TB ADD COLUMN phone VARCHAR(13) NULL;"
+            "ALTER TABLE USER_TB ADD COLUMN email_verified BOOLEAN NOT NULL DEFAULT 0;"
+            "ALTER TABLE USER_TB ADD COLUMN notify_agree BOOLEAN NOT NULL DEFAULT 1;"
+            "ALTER TABLE USER_TB ADD COLUMN last_login_at DATETIME NULL;"
+            "ALTER TABLE USER_TB ADD COLUMN password_changed_at DATETIME NULL;"
+            "ALTER TABLE REPORT_TB RENAME TO REPORT_OLD;"
+            + REPORT_TABLE +
+            "INSERT INTO REPORT_TB SELECT report_id, user_id, report_category, report_title, report_content,"
+            " report_location, report_date, report_status FROM REPORT_OLD;"
+            "DROP TABLE REPORT_OLD;"
+            "COMMIT;")
+    except sqlite3.Error:
+        con.rollback()
+        raise
+
+
 def _seed(con):
     pw = "safe1234"
     for uid, name, birth, parent, agree in (
             (ADMIN_ID, "관리자", "1990-01-01", None, 0),
             ("parent1", "보호자", "1975-05-05", None, 0),
             ("child1", "자녀", "2008-03-02", "parent1", 1)):
-        con.execute("INSERT INTO USER_TB VALUES (?,?,?,?,?,?,?,?,?)",
+        con.execute("INSERT INTO USER_TB(user_id, user_pw, user_name, birth_date, email, parents_id, created_at,"
+                    " location_agree, parents_accepted, email_verified) VALUES (?,?,?,?,?,?,?,?,?,1)",
                     (uid, hash_pw(pw), name, birth, f"{uid}@example.com", parent, now(), agree,
                      int(parent is not None)))
     if not con.execute("SELECT 1 FROM INFRA_TB LIMIT 1").fetchone():

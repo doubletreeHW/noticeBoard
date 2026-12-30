@@ -75,10 +75,99 @@ nav { display: grid; grid-template-columns: repeat(5, 1fr); border-top: 1px soli
 nav button { border: 0; border-radius: 0; min-height: 54px; padding: 4px; font-size: 14px; color: var(--muted); }
 nav button[aria-current=page] { color: var(--brand); font-weight: 700; box-shadow: inset 0 3px var(--brand); }
 #toast {
-  position: fixed; z-index: 5; left: 50%; bottom: 74px; transform: translateX(-50%); margin: 0;
+  position: fixed; inset: auto auto 74px 50%; transform: translateX(-50%); margin: 0; border: 0;
   width: max-content; max-width: calc(100vw - 32px); padding: 10px 16px; border-radius: 8px;
   background: var(--ink); color: #fff;
 }
+
+/* 회원 화면 */
+.sheet {
+  width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; padding: 0; border: 0;
+  color: var(--ink); background: var(--paper);
+}
+.sheet::backdrop { background: #17251f99; }
+.sheet header {
+  position: sticky; top: 0; z-index: 1; display: grid; grid-template-columns: 48px 1fr 48px; align-items: center;
+  height: 56px; background: var(--paper); border-bottom: 1px solid var(--line); font-weight: 700; text-align: center;
+}
+.icon { border: 0; min-height: 48px; padding: 0; font-size: 28px; line-height: 1; }
+.progress { height: 4px; background: var(--soft); }
+.progress i { display: block; height: 100%; background: var(--brand); }
+.sheet .body { max-width: 460px; margin: 0 auto; padding: 24px 20px 40px; }
+.sheet h1, .doc h1 { font-size: 22px; line-height: 1.4; margin: 0 0 8px; }
+.sheet h2, .doc h2 { font-size: 16px; margin: 24px 0 4px; }
+.sheet form { margin-top: 20px; }
+.sheet td, .sheet th, .doc td, .doc th { text-align: left; vertical-align: top; padding-right: 12px; font-size: 15px; }
+.logo { width: 56px; height: 56px; }
+.brand, .welcome { text-align: center; }
+.brand h1 { margin: 8px 0 0; }
+.brand p, .welcome p { margin: 4px 0 16px; }
+.field { margin-top: 16px; }
+.field label { margin: 0; }
+.field small { font-weight: 400; color: var(--muted); }
+.input { position: relative; }
+.input input:not([type=checkbox]) { min-height: 50px; padding: 10px 12px; }
+.input input[type=password], .input input:has(+ button) { padding-right: 84px; }
+.input button { position: absolute; right: 4px; top: 4px; min-height: 42px; margin: 0; border: 0; font-size: 14px; color: var(--muted); }
+.input input.code { font-size: 24px; letter-spacing: 10px; text-align: center; font-variant-numeric: tabular-nums; }
+.hint { min-height: 20px; margin: 4px 0 0; font-size: 13px; color: var(--muted); }
+.hint.good { color: var(--brand); } .hint.bad, .error { color: #b3261e; }
+.error { min-height: 24px; margin: 12px 0 0; font-size: 14px; }
+.wide { display: block; width: 100%; min-height: 52px; margin-top: 8px; }
+form .wide { margin-top: 4px; }
+button.danger { background: #b3261e; border-color: #b3261e; color: #fff; font-weight: 700; }
+button.danger:hover { background: #8c1d18; }
+.notice { background: #d5f0e4; color: #06492f; padding: 10px 12px; border-radius: 8px; font-size: 14px; }
+.links { display: flex; justify-content: center; flex-wrap: wrap; margin: 12px 0; }
+.links button { border: 0; margin: 0; font-size: 14px; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; }
+.check.all { background: var(--soft); border-radius: 8px; padding: 4px 12px; min-height: 52px; }
+.agree { display: flex; justify-content: space-between; align-items: center; padding-left: 12px; }
+.agree .check { margin: 0; flex: 1; font-size: 15px; }
+.agree button { border: 0; margin: 0; font-size: 14px; color: var(--muted); text-decoration: underline; }
+.cards { margin: 16px 0; }
+.cards li { display: flex; justify-content: space-between; align-items: center; gap: 12px; min-height: 60px; }
+.cards li div span { display: block; }
+.dots { list-style: disc; padding-left: 20px; }
+.dots li { border: 0; padding: 4px 0; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 20px 0 4px; }
+dt { color: var(--muted); } dd { margin: 0; text-align: right; }
+.profile { display: flex; gap: 14px; align-items: center; }
+.profile p { margin: 0 !important; }
+.avatar {
+  display: grid; place-items: center; width: 56px; height: 56px; flex: none; border-radius: 50%;
+  background: var(--brand); color: #fff; font-size: 22px; font-weight: 700;
+}
+.menus li { padding: 0; }
+.menu, .switch { display: flex; justify-content: space-between; align-items: center; gap: 16px; width: 100%; min-height: 52px; }
+.menu { border: 0; border-radius: 0; padding: 0 2px; text-align: left; }
+.menu span:first-child { flex: none; }
+.menu .value { color: var(--muted); font-size: 14px; text-align: right; }
+.menu .value::after { content: " ›"; }
+.switch { margin: 0; padding: 6px 2px; font-size: 16px; font-weight: 400; cursor: pointer; }
+.switch small { display: block; color: var(--muted); }
+.switch input {
+  appearance: none; flex: none; width: 48px; height: 28px; margin: 0; border-radius: 14px; background: #8c9a93; cursor: pointer;
+}
+.switch input::before {
+  content: ""; display: block; width: 22px; height: 22px; margin: 3px; border-radius: 50%; background: #fff; transition: transform .15s;
+}
+.switch input:checked { background: var(--brand); } .switch input:checked::before { transform: translateX(20px); }
+.call {
+  display: inline-grid; place-items: center; min-height: 44px; padding: 8px 16px; border-radius: 8px; text-decoration: none;
+  border: 1px solid var(--brand); color: var(--brand); font-weight: 700;
+}
+.call.police { background: #b3261e; border-color: #b3261e; color: #fff; }
+.doc { display: block; height: auto; max-width: 640px; margin: 0 auto; padding: 24px 20px; }
+.doc section { margin-bottom: 48px; }
+@media (prefers-reduced-motion: reduce) { .switch input::before { transition: none; } }
+@media (max-width: 799px) {  /* 휴대폰에서 내 정보는 지도 없이 전체 화면을 쓴다 */
+  body[data-tab=account] { grid-template-rows: minmax(0, 1fr) auto; }
+  body[data-tab=account] main { display: none; }
+}
+@media (min-width: 600px) {
+  .sheet { width: 460px; height: min(760px, 92dvh); margin: auto; border-radius: 16px; }
+}
+
 @media (min-width: 800px) {
   body { grid-template: minmax(0, 1fr) auto / 400px minmax(0, 1fr); }
   main { grid-area: 1 / 2 / 3 / 3; }

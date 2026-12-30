@@ -2,64 +2,33 @@
 import json
 import math
 import os
-import re
-import secrets
-import smtplib
 import sqlite3
 import threading
 import time
 from collections import Counter, defaultdict
-from datetime import date, datetime
-from email.message import EmailMessage
+from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import common
 import db
+import members
+from common import ApiError, coord, need_user, number, text
 
 HOST = os.environ.get("SAFEAPP_HOST", "127.0.0.1")
 PORT = int(os.environ.get("SAFEAPP_PORT", "8000"))
 STATIC = Path(__file__).parent / "static"
 FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
+         "/member.js": ("member.js", "text/javascript"), "/terms.html": ("terms.html", "text/html"),
          "/style.css": ("style.css", "text/css")}
+HTTPS = os.environ.get("SAFEAPP_HTTPS") == "1"  # HTTPS로 배포하면 켠다 (쿠키를 암호화된 연결로만 보낸다)
 MAX_BODY = 1_000_000
 MAX_INFRA = 1500          # 한 화면에 내려보낼 최대 시설 수
 MAX_SCORE = 100           # 안전점수 만점
 ROUTE_RADIUS_M = 50       # 경로에서 이 거리 안에 있는 시설만 점수에 포함
 MAX_DETOUR = 1.5          # 최단 경로 대비 허용하는 최대 우회 비율
-SESSIONS = {}             # 토큰 → 회원ID (서버를 재시작하면 로그아웃된다)
-DUMMY_PW = db.hash_pw("dummy")
-LOGIN_WINDOW = 600        # 로그인 실패를 세는 시간(초)
-LOGIN_MAX_ID = 5          # 같은 접속지에서 한 아이디로 틀릴 수 있는 횟수
-LOGIN_MAX_IP = 50         # 같은 접속지에서 틀릴 수 있는 전체 횟수
-ATTEMPTS = {}             # (접속지, 아이디) 또는 (접속지,) → 시도 시각 목록
-ATTEMPTS_LOCK = threading.Lock()
-
-
-class ApiError(Exception):
-    def __init__(self, status, message):
-        super().__init__(message)
-        self.status = status
-
-
-# ---------- 입력 검증 ----------
-def text(data, key, label, limit, minimum=1):
-    value = data.get(key)
-    value = value.strip() if isinstance(value, str) else ""
-    if not minimum <= len(value) <= limit:
-        raise ApiError(400, f"{label}: {minimum}~{limit}자로 입력해 주세요.")
-    return value
-
-
-def coord(data, lat_key="lat", lng_key="lng"):
-    try:
-        lat, lng = float(data[lat_key]), float(data[lng_key])
-    except (KeyError, TypeError, ValueError):
-        raise ApiError(400, "위치 좌표가 올바르지 않습니다.") from None
-    if not (-90 <= lat <= 90 and -180 <= lng <= 180):  # NaN도 여기서 걸러진다
-        raise ApiError(400, "위치 좌표가 범위를 벗어났습니다.")
-    return round(lat, 7), round(lng, 7)
 
 
 def bbox(query):
@@ -68,124 +37,9 @@ def bbox(query):
     return south, north, west, east
 
 
-def need_user(user):
-    if not user:
-        raise ApiError(401, "로그인이 필요합니다.")
-    return user
-
-
-# ---------- 회원 ----------
-def public_user(con, user):
-    parent = con.execute("SELECT user_name FROM USER_TB WHERE user_id=?",
-                         (user["parents_id"],)).fetchone()
-    accepted = bool(parent and user["parents_accepted"])
-    return {"id": user["user_id"], "name": user["user_name"], "email": user["email"],
-            "parentId": user["parents_id"], "parentAccepted": accepted,
-            "parentName": parent[0] if accepted else None,  # 수락 전에는 이름을 알리지 않는다
-            "locationAgree": bool(user["location_agree"]),
-            "isAdmin": user["user_id"] == db.ADMIN_ID}
-
-
-def signup(con, user, query, data):
-    uid = text(data, "id", "아이디", 20, 4)
-    if not re.fullmatch(r"[A-Za-z0-9_]+", uid):
-        raise ApiError(400, "아이디는 영문, 숫자, 밑줄만 쓸 수 있습니다.")
-    if uid.lower() == db.ADMIN_ID:
-        raise ApiError(409, "사용할 수 없는 아이디입니다.")
-    password = data.get("password")
-    if not isinstance(password, str) or not 8 <= len(password) <= 100:
-        raise ApiError(400, "비밀번호: 8~100자로 입력해 주세요.")
-    name = text(data, "name", "이름", 20)
-    email = text(data, "email", "이메일", 100, 5)
-    if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
-        raise ApiError(400, "이메일 형식이 올바르지 않습니다.")
-    try:
-        birth = date.fromisoformat(data.get("birth") or "")
-    except (TypeError, ValueError):
-        raise ApiError(400, "생년월일을 확인해 주세요.") from None
-    if not date(1900, 1, 1) <= birth <= date.today():
-        raise ApiError(400, "생년월일을 확인해 주세요.")
-    try:
-        con.execute("INSERT INTO USER_TB VALUES (?,?,?,?,?,NULL,?,?,0)",
-                    (uid, db.hash_pw(password), name, birth.isoformat(), email, db.now(),
-                     int(data.get("locationAgree") is True)))
-    except sqlite3.IntegrityError:
-        raise ApiError(409, "이미 사용 중인 아이디입니다.") from None
-    return start_session(con, uid)
-
-
-def start_session(con, uid):
-    token = secrets.token_urlsafe(32)
-    SESSIONS[token] = uid
-    user = con.execute("SELECT * FROM USER_TB WHERE user_id=?", (uid,)).fetchone()
-    return {"user": public_user(con, user), "_cookie": token}
-
-
-def count_attempt(ip, uid):
-    """시도를 먼저 기록하고 한도를 넘었으면 막는다. (동시에 여러 번 보내도 우회할 수 없다)"""
-    now = time.monotonic()
-    with ATTEMPTS_LOCK:
-        for key in list(ATTEMPTS):
-            ATTEMPTS[key] = [t for t in ATTEMPTS[key] if now - t < LOGIN_WINDOW]
-            if not ATTEMPTS[key]:
-                del ATTEMPTS[key]
-        for key, limit in (((ip, uid), LOGIN_MAX_ID), ((ip,), LOGIN_MAX_IP)):
-            times = ATTEMPTS.get(key, [])
-            if len(times) >= limit:
-                wait = math.ceil((LOGIN_WINDOW - (now - times[0])) / 60)
-                raise ApiError(429, f"로그인 시도가 너무 많습니다. {wait}분 뒤에 다시 시도해 주세요.")
-        for key in ((ip, uid), (ip,)):
-            ATTEMPTS.setdefault(key, []).append(now)
-    return now
-
-
-def clear_attempts(ip, uid, stamp):
-    with ATTEMPTS_LOCK:
-        ATTEMPTS.pop((ip, uid), None)
-        if stamp in ATTEMPTS.get((ip,), []):
-            ATTEMPTS[(ip,)].remove(stamp)
-
-
-def login(con, user, query, data):
-    uid, password = str(data.get("id", ""))[:20], str(data.get("password", ""))[:100]
-    stamp = count_attempt(data["_ip"], uid)
-    row = con.execute("SELECT user_pw FROM USER_TB WHERE user_id=?", (uid,)).fetchone()
-    # 없는 아이디도 같은 시간이 걸리게 해서 가입 여부가 드러나지 않게 한다
-    if not db.check_pw(password, row[0] if row else DUMMY_PW) or not row:
-        raise ApiError(401, "아이디 또는 비밀번호가 올바르지 않습니다.")
-    clear_attempts(data["_ip"], uid, stamp)
-    return start_session(con, uid)
-
-
 def me(con, user, query, data):
-    return {"user": public_user(con, user) if user else None,
+    return {"user": members.public_user(con, user) if user else None,
             "sampleData": db.is_sample(con), "categories": db.CATEGORIES}
-
-
-def update_me(con, user, query, data):
-    uid = need_user(user)["user_id"]
-    if "locationAgree" in data:
-        con.execute("UPDATE USER_TB SET location_agree=? WHERE user_id=?",
-                    (int(data["locationAgree"] is True), uid))
-        if data["locationAgree"] is not True:
-            forget_locations(con, uid)
-    if "parentId" in data:
-        parent = str(data["parentId"] or "").strip() or None
-        if parent == uid:
-            raise ApiError(400, "자기 자신은 보호자로 등록할 수 없습니다.")
-        if parent and not con.execute("SELECT 1 FROM USER_TB WHERE user_id=?", (parent,)).fetchone():
-            raise ApiError(404, "해당 아이디의 회원이 없습니다.")
-        if parent != user["parents_id"]:  # 새 보호자는 다시 수락해야 한다
-            con.execute("UPDATE USER_TB SET parents_id=?, parents_accepted=0 WHERE user_id=?",
-                        (parent, uid))
-            forget_locations(con, uid)
-    row = con.execute("SELECT * FROM USER_TB WHERE user_id=?", (uid,)).fetchone()
-    return {"user": public_user(con, row)}
-
-
-def forget_locations(con, uid):
-    """동의를 철회하거나 보호자가 바뀌면 지난 위치 기록도 남기지 않는다."""
-    con.execute("DELETE FROM LOCATION_TB WHERE regist_id=?", (uid,))
 
 
 # ---------- 방범 인프라 · 안전점수 ----------
@@ -353,9 +207,9 @@ def reports(con, user, query, data):
         lat, lng = map(float, r["report_location"].split(","))
         item = {"id": r["report_id"], "category": r["report_category"], "title": r["report_title"],
                 "content": r["report_content"], "lat": lat, "lng": lng, "date": r["report_date"],
-                "status": r["report_status"], "mine": r["user_id"] == uid}
+                "status": r["report_status"], "mine": uid is not None and r["user_id"] == uid}
         if uid == db.ADMIN_ID:
-            item["author"] = r["user_id"]
+            item["author"] = r["user_id"] or "탈퇴한 회원"
         items.append(item)
     return {"items": items}
 
@@ -369,13 +223,6 @@ def report_fields(data):
     return data["category"], title, content, f"{lat:.7f},{lng:.7f}"
 
 
-def report_id(data):
-    rid = data.get("id")
-    if type(rid) is not int or not 0 < rid < 2 ** 63:
-        raise ApiError(400, "제보 번호가 올바르지 않습니다.")
-    return rid
-
-
 def add_report(con, user, query, data):
     uid = need_user(user)["user_id"]
     cur = con.execute(
@@ -386,7 +233,7 @@ def add_report(con, user, query, data):
 
 
 def edit_report(con, user, query, data):
-    uid, rid = need_user(user)["user_id"], report_id(data)
+    uid, rid = need_user(user)["user_id"], number(data)
     done = con.execute(
         "UPDATE REPORT_TB SET report_category=?, report_title=?, report_content=?, report_location=?"
         " WHERE report_id=? AND user_id=? AND report_status='대기'",
@@ -397,7 +244,7 @@ def edit_report(con, user, query, data):
 
 
 def delete_report(con, user, query, data):
-    uid, rid = need_user(user)["user_id"], report_id(data)
+    uid, rid = need_user(user)["user_id"], number(data)
     done = con.execute(
         "DELETE FROM REPORT_TB WHERE report_id=? AND (? OR (user_id=? AND report_status='대기'))",
         (rid, uid == db.ADMIN_ID, uid)).rowcount
@@ -418,43 +265,22 @@ def refuse_report_change(con, uid, rid):
 def update_report(con, user, query, data):
     if need_user(user)["user_id"] != db.ADMIN_ID:
         raise ApiError(403, "관리자만 처리 상태를 바꿀 수 있습니다.")
-    rid, status = report_id(data), data.get("status")
+    rid, status = number(data), data.get("status")
     if status not in db.STATUSES:
         raise ApiError(400, "처리 상태가 올바르지 않습니다.")
     row = con.execute(
-        "SELECT r.report_title, r.report_status, u.email FROM REPORT_TB r"
-        " JOIN USER_TB u ON u.user_id=r.user_id WHERE report_id=?", (rid,)).fetchone()
+        "SELECT r.report_title, r.report_status, u.email, u.notify_agree FROM REPORT_TB r"
+        " LEFT JOIN USER_TB u ON u.user_id=r.user_id WHERE report_id=?", (rid,)).fetchone()
     if not row:
         raise ApiError(404, "제보를 찾을 수 없습니다.")
     if row["report_status"] == status:
         return {"mail": "none"}
     con.execute("UPDATE REPORT_TB SET report_status=? WHERE report_id=?", (status, rid))
     con.commit()
-    return {"mail": notify(row["email"], row["report_title"], status)}
-
-
-def notify(to, title, status):
-    """처리 상태 메일. SMTP 설정이 없으면 보내지 않고 콘솔에 남긴다."""
-    body = f"제보하신 '{title}'의 처리 상태가 '{status}'(으)로 변경되었습니다."
-    host = os.environ.get("SMTP_HOST")
-    if not host:
-        print(f"[메일 미발송 - SMTP 설정 없음] {to}: {body}")
-        return "not_configured"
-    msg = EmailMessage()
-    msg["Subject"] = f"[방범앱] 제보 처리 상태: {status}"
-    msg["From"], msg["To"] = os.environ["SMTP_USER"], to
-    msg.set_content(body)
-
-    def send():
-        try:
-            with smtplib.SMTP(host, int(os.environ.get("SMTP_PORT", "587")), timeout=15) as smtp:
-                smtp.starttls()
-                smtp.login(os.environ["SMTP_USER"], os.environ["SMTP_PASSWORD"])
-                smtp.send_message(msg)
-        except (OSError, KeyError, smtplib.SMTPException) as err:
-            print(f"[메일 발송 실패] {to}: {err}")
-    threading.Thread(target=send, daemon=True).start()
-    return "queued"
+    if not row["notify_agree"]:  # 알림을 껐거나 탈퇴한 회원
+        return {"mail": "off"}
+    return {"mail": common.send_mail(row["email"], f"제보 처리 상태: {status}",
+                                     f"제보하신 '{row['report_title']}'의 처리 상태가 '{status}'(으)로 변경되었습니다.")}
 
 
 # ---------- 자녀 위치 ----------
@@ -477,7 +303,7 @@ def add_location(con, user, query, data):
 
 def children(con, user, query, data):
     result, requests = [], []
-    for c in con.execute("SELECT user_id, user_name, location_agree, parents_accepted FROM USER_TB"
+    for c in con.execute("SELECT user_id, user_name, birth_date, location_agree, parents_accepted FROM USER_TB"
                          " WHERE parents_id=?", (need_user(user)["user_id"],)).fetchall():
         if not c["parents_accepted"]:
             requests.append({"id": c["user_id"], "name": c["user_name"]})
@@ -488,25 +314,10 @@ def children(con, user, query, data):
             (c["user_id"], db.location_cutoff())).fetchall() if c["location_agree"] else []
         age = (datetime.now() - datetime.fromisoformat(rows[0][2])).total_seconds() if rows else None
         result.append({"id": c["user_id"], "name": c["user_name"], "agree": bool(c["location_agree"]),
+                       "isMinor": members.is_minor(c),
                        "trail": [[r[0], r[1]] for r in rows], "time": rows[0][2] if rows else None,
                        "age": age})
     return {"items": result, "requests": requests}
-
-
-def answer_child(con, user, query, data):
-    """보호 요청을 수락하거나, 거절·해제한다."""
-    parent, child = need_user(user)["user_id"], str(data.get("id", ""))
-    if data.get("accept") is True:
-        change = "parents_accepted=1"
-    else:
-        change = "parents_id=NULL, parents_accepted=0"
-    done = con.execute(f"UPDATE USER_TB SET {change} WHERE user_id=? AND parents_id=?",
-                       (child, parent)).rowcount
-    if not done:
-        raise ApiError(404, "보호 요청을 찾을 수 없습니다.")
-    if data.get("accept") is not True:
-        forget_locations(con, child)
-    return {"ok": True}
 
 
 def purge_loop():
@@ -514,23 +325,22 @@ def purge_loop():
         con = db.connect()
         try:
             db.purge_locations(con)
+            db.purge_expired(con)
         except sqlite3.Error as err:
-            print(f"[위치 기록 정리 실패] {err}")
+            print(f"[만료된 기록 정리 실패] {err}")
         finally:
             con.close()
         time.sleep(3600)
 
 
 ROUTES = {
-    ("POST", "/api/signup"): signup, ("POST", "/api/login"): login,
-    ("GET", "/api/me"): me, ("PATCH", "/api/me"): update_me,
+    **members.ROUTES, ("GET", "/api/me"): me,
     ("GET", "/api/infra"): infra, ("GET", "/api/areas"): areas, ("GET", "/api/area"): area_detail,
     ("GET", "/api/route/vias"): route_vias, ("POST", "/api/route/score"): route_score,
     ("GET", "/api/reports"): reports, ("POST", "/api/reports"): add_report,
     ("PATCH", "/api/reports"): update_report, ("PUT", "/api/reports"): edit_report,
     ("DELETE", "/api/reports"): delete_report,
     ("POST", "/api/location"): add_location, ("GET", "/api/children"): children,
-    ("PATCH", "/api/children"): answer_child,
 }
 
 
@@ -547,23 +357,18 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         try:
             data = self.read_json()
-            data["_ip"] = self.client_address[0]
+            data["_ip"], data["_agent"] = self.client_address[0], self.headers.get("User-Agent", "")
             if self.command == "GET" and url.path in FILES:
                 name, kind = FILES[url.path]
                 return self.reply(200, (STATIC / name).read_bytes(), f"{kind}; charset=utf-8")
-            token = self.token()
-            if (self.command, url.path) == ("POST", "/api/logout"):
-                SESSIONS.pop(token, None)
-                return self.reply_json(200, {"ok": True}, "")
             handler = ROUTES.get((self.command, url.path))
             if not handler:
                 raise ApiError(404, "요청한 주소가 없습니다.")
             query = {k: v[0] for k, v in parse_qs(url.query).items()}
             con = db.connect()
             try:
-                user = con.execute("SELECT * FROM USER_TB WHERE user_id=?",
-                                   (SESSIONS.get(token),)).fetchone()
                 with con:
+                    user = members.session_user(con, self.token())
                     result = handler(con, user, query, data)
             finally:
                 con.close()
@@ -611,9 +416,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        if cookie is not None:
-            age = "" if cookie else "; Max-Age=0"
-            self.send_header("Set-Cookie", f"sid={cookie}; Path=/; HttpOnly; SameSite=Strict{age}")
+        self.send_header("X-Frame-Options", "DENY")
+        if cookie:
+            token, seconds = cookie
+            self.send_header("Set-Cookie", f"sid={token}; Path=/; HttpOnly; SameSite=Strict"
+                             + ("" if seconds is None else f"; Max-Age={seconds}") + ("; Secure" if HTTPS else ""))
         self.end_headers()
         self.wfile.write(body)
 

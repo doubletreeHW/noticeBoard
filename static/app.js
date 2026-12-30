@@ -22,16 +22,22 @@ async function api(method, path, body) {
     throw new Error("서버에 연결할 수 없습니다.");
   }
   const data = await res.json();
+  if (res.status === 401 && state.me) {   // 로그인이 만료되었거나 다른 기기에서 로그아웃시킨 경우
+    stopSending();
+    state.me = null;
+  }
   if (!res.ok) throw Object.assign(new Error(data.error), { status: res.status });
   return data;
 }
 
 let toastTimer;
 function toast(message) {
-  $("#toast").textContent = message;
-  $("#toast").hidden = false;
+  const box = $("#toast");
+  box.textContent = message;
+  if (box.matches(":popover-open")) box.hidePopover();   // 열려 있는 시트보다 위에 다시 띄운다
+  box.showPopover();
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $("#toast").hidden = true; }, 4000);
+  toastTimer = setTimeout(() => box.hidePopover(), 4000);
 }
 const guard = fn => async (...args) => {
   try { await fn(...args); } catch (err) { toast(err.message); }
@@ -157,7 +163,7 @@ map.on("click", guard(async ({ latlng }) => {
 const TABS = { around: viewAround, route: viewRoute, report: viewReport, family: viewFamily,
   account: viewAccount };
 function openTab(tab) {
-  state.tab = tab;
+  state.tab = document.body.dataset.tab = tab;
   clearInterval(state.pollTimer);
   layers.tab.clearLayers();
   for (const b of document.querySelectorAll("nav button")) {
@@ -173,8 +179,10 @@ const sampleNote = () => state.sample
   ? `<p class="sample">지금 보이는 시설은 무작위로 만든 가상 데이터입니다. 실제 이동에 참고하지 마세요.</p>` : "";
 const loginPrompt = why => {
   panel.innerHTML = `<h1>로그인이 필요합니다</h1><p>${why}</p>
-    <div class="row"><button class="primary" id="goLogin">로그인 / 회원가입</button></div>`;
-  $("#goLogin").onclick = () => openTab("account");
+    <div class="row"><button class="primary" id="goLogin">로그인</button>
+    <button id="goJoin">회원가입</button></div>`;
+  $("#goLogin").onclick = () => openLogin();
+  $("#goJoin").onclick = openSignup;
 };
 
 // ---------- 주변: 안전점수 ----------
@@ -215,13 +223,31 @@ async function showArea(lat, lng) {
 // ---------- 안심 경로 ----------
 async function viewRoute() {
   panel.innerHTML = `${sampleNote()}<h1>안심 경로 찾기</h1>
+    <div class="row" id="places"></div>
     <p id="ends"></p>
-    <div class="row"><button class="primary" id="find">경로 찾기</button></div>
+    <div class="row"><button class="primary" id="find">경로 찾기</button><button id="savePlace">도착지 저장</button></div>
     <p class="muted">경로 50m 안의 시설 수를 1km당으로 바꿔 점수를 비교합니다. 최단 경로보다 1.5배 넘게 먼 길은
       제외합니다. 길 정보를 얻기 위해 출발지와 도착지 좌표가 OpenStreetMap 경로 서버로 전송됩니다.</p>
     <div id="routes"></div>`;
   $("#find").onclick = guard(findRoute);
+  $("#savePlace").onclick = () => state.me ? openSavePlace(state.dest) : openLogin("", "자주 가는 곳을 저장하려면 로그인해 주세요.");
   showEnds();
+  await showPlaces();
+}
+
+async function showPlaces() {
+  const box = $("#places");
+  if (!box) return;
+  const { items } = state.me ? await api("GET", "/api/places") : { items: [] };
+  box.innerHTML = items.map((p, i) => `<button data-place="${i}">${esc(p.name)}</button>`).join("");
+  for (const b of box.querySelectorAll("[data-place]")) {
+    b.onclick = () => {
+      const p = items[b.dataset.place];
+      state.dest = [p.lat, p.lng];
+      showEnds();
+      map.setView(state.dest, 15);
+    };
+  }
 }
 
 function showEnds() {
@@ -231,6 +257,7 @@ function showEnds() {
   $("#ends").textContent = !state.pos ? "먼저 지도 위의 ‘내 위치’ 또는 ‘위치 직접 지정’으로 출발지를 정해 주세요."
     : !state.dest ? "지도에서 도착지를 눌러 주세요." : "출발지와 도착지를 정했습니다.";
   $("#find").disabled = !(state.pos && state.dest);
+  $("#savePlace").hidden = !state.dest;
 }
 
 async function osrm(points, alternatives) {
@@ -325,6 +352,7 @@ async function viewReport() {
       try {
         const { mail } = await api("PATCH", "/api/reports", { id: +s.dataset.report, status: s.value });
         toast(mail === "queued" ? "상태를 바꾸고 제보자에게 메일을 보내는 중입니다."
+          : mail === "off" ? "상태를 바꿨습니다. 알림을 받지 않는 회원이라 메일은 보내지 않았습니다."
           : "상태를 바꿨습니다. 메일 설정이 없어 알림은 보내지 않았습니다.");
       } finally { await viewReport(); }
     });
@@ -375,17 +403,25 @@ async function viewFamily() {
   if (state.tab !== "family") return;
   const me = state.me;
   if (!me) return loginPrompt("로그인이 만료되었습니다. 다시 로그인해 주세요.");
-  panel.innerHTML = `<h1>내 위치를 보호자에게 보내기</h1>
+  const contacts = (await api("GET", "/api/contacts")).items;
+  if (state.tab !== "family") return;
+  panel.innerHTML = `<h1>긴급 전화</h1><div class="row"><a class="call police" href="tel:112">112 신고</a>
+      ${contacts.map(c => `<a class="call" href="${tel(c.phone)}">${esc(c.name)}</a>`).join("")}
+      <button id="editContacts">${contacts.length ? "편집" : "비상 연락처 등록"}</button></div>
+    <h2>내 위치를 보호자에게 보내기</h2>
     ${me.parentId ? `<p>보호자: ${me.parentAccepted ? `<b>${esc(me.parentName)}</b> (${esc(me.parentId)})`
         : `<b>${esc(me.parentId)}</b> <span class="status">수락 대기 중</span>`}</p>
       <label class="check"><input type="checkbox" id="agree" ${me.locationAgree ? "checked" : ""}>위치 정보 제공에 동의합니다</label>
       <p id="sending" class="muted"></p>
-      <div class="row"><button id="send"></button><button id="unlink">${me.parentAccepted ? "보호자 해제" : "요청 취소"}</button></div>
+      <div class="row"><button id="send"></button><button id="unlink" ${me.isMinor ? "hidden" : ""}>${me.parentAccepted ? "보호자 해제" : "요청 취소"}</button></div>
       <p class="muted">위치 기록은 24시간 뒤 삭제됩니다. 동의를 철회하거나 보호자를 해제하면 바로 삭제됩니다.</p>`
     : `<form id="parentForm"><label>보호자 아이디<input name="parentId" maxlength="20" autocomplete="off" required></label>
       <p class="muted">상대가 요청을 수락하고 내가 위치 제공에 동의하면 이 회원이 내 위치를 볼 수 있습니다.</p>
       <button class="primary">보호자 요청</button></form>`}
-    <div id="requests"></div><h2>내가 보호하는 사람</h2><ul id="children"></ul>`;
+    <div id="requests"></div><h2>내가 보호하는 사람</h2><ul id="children"></ul>
+    ${me.isMinor ? "" : `<div class="row"><button id="addChild">만 14세 미만 자녀 계정 만들기</button></div>`}`;
+  $("#editContacts").onclick = guard(openContacts);
+  if ($("#addChild")) $("#addChild").onclick = openAddChild;
   if (me.parentId) {
     $("#agree").onchange = guard(async e => {
       if (!e.target.checked) stopSending();
@@ -480,11 +516,12 @@ function showChildren(items, focus) {
     <button class="link" data-i="${i}" ${c.time ? "" : "disabled"}>${esc(c.name)} (${esc(c.id)})</button>
     <p class="muted">${!c.agree ? "위치 제공에 동의하지 않았습니다." : !c.time ? "아직 받은 위치가 없습니다."
       : c.age < 30 ? `실시간 수신 중 · ${esc(c.time)}` : `수신이 끊겼습니다 · 마지막 위치 ${esc(c.time)}`}</p>
-    <button data-release="${i}">보호 해제</button></li>`).join("")
+    <button data-release="${i}">${c.isMinor ? "계정 삭제" : "보호 해제"}</button></li>`).join("")
     || `<li class="muted">아직 없습니다. 상대가 내 아이디로 보호자 요청을 보내면 위에 나타납니다.</li>`;
   for (const b of panel.querySelectorAll("[data-release]")) {
     b.onclick = guard(async () => {
       const c = items[b.dataset.release];
+      if (c.isMinor) return openDeleteChild(c);
       if (confirm(`${c.name}님의 보호를 해제할까요? 위치 기록도 삭제됩니다.`)) await answerChild(c.id, false);
     });
   }
@@ -497,43 +534,6 @@ function showChildren(items, focus) {
   for (const b of panel.querySelectorAll("#children [data-i]")) {
     b.onclick = () => map.setView(items[b.dataset.i].trail[0], 17);
   }
-}
-
-// ---------- 내 정보 ----------
-async function viewAccount(join = false) {
-  if (state.me) {
-    panel.innerHTML = `<h1>${esc(state.me.name)}님</h1>
-      <table><tbody><tr><th>아이디</th><td>${esc(state.me.id)}</td></tr>
-      <tr><th>이메일</th><td>${esc(state.me.email)}</td></tr>
-      <tr><th>보호자</th><td>${esc(state.me.parentId ? `${state.me.parentId}${state.me.parentAccepted ? "" : " (수락 대기 중)"}` : "없음")}</td></tr>
-      <tr><th>위치 제공 동의</th><td>${state.me.locationAgree ? "동의" : "동의 안 함"}</td></tr></tbody></table>
-      <p class="muted">보호자와 위치 동의는 ‘보호’에서 바꿀 수 있습니다.</p>
-      <div class="row"><button id="logout">로그아웃</button></div>`;
-    $("#logout").onclick = guard(async () => {
-      stopSending();
-      await api("POST", "/api/logout", {});
-      state.me = null;
-      await openTab("account");
-    });
-    return;
-  }
-  panel.innerHTML = `<h1>${join ? "회원가입" : "로그인"}</h1><form id="auth">
-    <label>아이디<input name="id" maxlength="20" autocomplete="username" autocapitalize="none" required></label>
-    <label>비밀번호<input name="password" type="password" maxlength="100" ${join ? 'minlength="8" placeholder="8자 이상"' : ""}
-      autocomplete="${join ? "new" : "current"}-password" required></label>
-    ${join ? `<label>이름<input name="name" maxlength="20" autocomplete="name" required></label>
-      <label>생년월일<input name="birth" type="date" required></label>
-      <label>이메일<input name="email" type="email" maxlength="100" autocomplete="email" required></label>
-      <p class="muted">제보 처리 결과를 이 주소로 보내 드립니다.</p>
-      <label class="check"><input type="checkbox" name="agree">위치 정보 제공에 동의합니다 (선택)</label>` : ""}
-    <div class="row"><button class="primary">${join ? "가입하기" : "로그인"}</button>
-      <button type="button" id="swap">${join ? "로그인으로" : "회원가입"}</button></div></form>`;
-  $("#swap").onclick = () => viewAccount(!join);
-  onSubmit("#auth", async ({ agree, ...f }) => {
-    const path = join ? "/api/signup" : "/api/login";
-    state.me = (await api("POST", path, join ? { ...f, locationAgree: agree === "on" } : f)).user;
-    await openTab("account");
-  });
 }
 
 guard(async () => {
